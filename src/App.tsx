@@ -21,8 +21,27 @@ import {
   CheckCircle2,
   X,
   Sliders,
-  RotateCcw
+  RotateCcw,
+  LogIn,
+  LogOut,
+  Cloud,
+  UploadCloud,
+  HardDrive
 } from 'lucide-react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User
+} from 'firebase/auth';
+import { auth, googleProvider, isFirebaseConfigured } from './lib/firebase';
+import {
+  deleteUserRecipe,
+  migrateLocalRecipesToCloud,
+  saveUserRecipe,
+  subscribeUserRecipes
+} from './lib/recipeStorage';
 
 interface LiquidIngredient {
   id: string;
@@ -188,6 +207,8 @@ function parseNum(val: number | string | undefined | null): number {
 }
 
 const STORAGE_KEY = 'bakers_calculator_saved_recipes_v2';
+const STORAGE_BACKUP_KEY = 'bakers_calculator_saved_recipes_v2_backup';
+const getMigrationMarkerKey = (uid: string) => `bakers_calculator_migrated_uid_${uid}`;
 
 export default function App() {
   // 基本配方狀態 - 預設空白，無任何預設數字
@@ -235,8 +256,8 @@ export default function App() {
     { id: 'dry-butter', name: '奶油 (Butter)', percentage: '', deletable: true }
   ]);
 
-  // 配方簿與通知狀態
-  const [savedRecipes, setSavedRecipes] = useState<SavedRecipe[]>(() => {
+  // 本機配方簿狀態（未登入時使用；登入後保留供遷移，不被雲端覆蓋）
+  const [localRecipes, setLocalRecipes] = useState<SavedRecipe[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
@@ -251,6 +272,19 @@ export default function App() {
     return [];
   });
 
+  // Firebase Auth 與雲端配方狀態
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(isFirebaseConfigured);
+  const [isAuthActionPending, setIsAuthActionPending] = useState<boolean>(false);
+  const [cloudRecipes, setCloudRecipes] = useState<SavedRecipe[]>([]);
+  const [isCloudLoaded, setIsCloudLoaded] = useState<boolean>(false);
+  const [isMigrating, setIsMigrating] = useState<boolean>(false);
+  const [migrationDismissed, setMigrationDismissed] = useState<boolean>(false);
+  const [migrationMarkerVersion, setMigrationMarkerVersion] = useState<number>(0);
+
+  // 登入後顯示雲端列表，未登入顯示本機列表
+  const savedRecipes = user ? cloudRecipes : localRecipes;
+
   const [isBookModalOpen, setIsBookModalOpen] = useState(false);
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -258,19 +292,136 @@ export default function App() {
   const captureCardRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(savedRecipes));
-    } catch {
-      // ignore storage errors
-    }
-  }, [savedRecipes]);
-
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     setToast({ message, type });
     setTimeout(() => {
       setToast(prev => (prev?.message === message ? null : prev));
     }, 3000);
+  };
+
+  // 僅同步本機配方回 localStorage，避免登入雲端後誤覆蓋未遷移的舊資料
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(localRecipes));
+    } catch {
+      // ignore storage errors
+    }
+  }, [localRecipes]);
+
+  // 監聽 Firebase Auth 登入狀態
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthLoading(false);
+      return;
+    }
+    const unsubscribe = onAuthStateChanged(auth, nextUser => {
+      setUser(nextUser);
+      setAuthLoading(false);
+      setMigrationDismissed(false);
+      if (!nextUser) {
+        setCloudRecipes([]);
+        setIsCloudLoaded(false);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 登入後即時訂閱 Firestore users/{uid}/recipes
+  useEffect(() => {
+    if (!user) return;
+    setIsCloudLoaded(false);
+    const unsubscribe = subscribeUserRecipes<SavedRecipe>(
+      user.uid,
+      recipes => {
+        setCloudRecipes(recipes);
+        setIsCloudLoaded(true);
+      },
+      err => {
+        console.error('Firestore subscribe error:', err);
+        setIsCloudLoaded(true);
+        showToast('雲端配方同步失敗，請檢查網路或權限設定', 'error');
+      }
+    );
+    return () => unsubscribe();
+  }, [user]);
+
+  // 計算尚未遷移至雲端的本機舊配方（已標記完成或已存在相同 id 者不重複提示）
+  const unmigratedLocalRecipes = useMemo(() => {
+    if (!user || !isCloudLoaded || migrationDismissed || localRecipes.length === 0) {
+      return [];
+    }
+    try {
+      if (localStorage.getItem(getMigrationMarkerKey(user.uid))) {
+        return [];
+      }
+    } catch {
+      // ignore storage errors
+    }
+    const cloudIds = new Set(cloudRecipes.map(r => r.id));
+    return localRecipes.filter(r => !cloudIds.has(r.id));
+  }, [user, isCloudLoaded, migrationDismissed, localRecipes, cloudRecipes, migrationMarkerVersion]);
+
+  const handleGoogleSignIn = async () => {
+    if (!isFirebaseConfigured || !auth || !googleProvider) {
+      showToast('雲端同步尚未設定 Firebase 環境變數，目前使用本機模式', 'error');
+      return;
+    }
+    setIsAuthActionPending(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('已登入 Google 帳號，配方簿將自動同步至雲端');
+    } catch (err: any) {
+      if (err?.code === 'auth/popup-blocked') {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          console.error('Google redirect sign-in error:', redirectErr);
+        }
+      }
+      if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+        console.error('Google sign-in error:', err);
+        showToast('Google 登入失敗，請稍後再試', 'error');
+      }
+    } finally {
+      setIsAuthActionPending(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    if (!auth) return;
+    setIsAuthActionPending(true);
+    try {
+      await signOut(auth);
+      showToast('已登出，目前切換回本機配方簿模式');
+    } catch (err) {
+      console.error('Sign-out error:', err);
+      showToast('登出失敗，請稍後再試', 'error');
+    } finally {
+      setIsAuthActionPending(false);
+    }
+  };
+
+  const handleMigrateLocalRecipes = async () => {
+    if (!user || unmigratedLocalRecipes.length === 0 || isMigrating) return;
+    setIsMigrating(true);
+    try {
+      const count = await migrateLocalRecipesToCloud(user.uid, unmigratedLocalRecipes);
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY) ?? JSON.stringify(localRecipes);
+        localStorage.setItem(STORAGE_BACKUP_KEY, raw);
+        localStorage.setItem(getMigrationMarkerKey(user.uid), new Date().toISOString());
+      } catch {
+        // ignore storage errors
+      }
+      setMigrationMarkerVersion(v => v + 1);
+      showToast(`已將 ${count} 筆本機配方安全匯入雲端（原資料已備份保留）`);
+    } catch (err) {
+      console.error('Migrate local recipes error:', err);
+      showToast('本機配方匯入雲端失敗，請稍後重試', 'error');
+    } finally {
+      setIsMigrating(false);
+    }
   };
 
   // 更新烤箱設定
@@ -798,7 +949,7 @@ export default function App() {
   };
 
   // 儲存配方至配方簿
-  const handleSaveToBook = () => {
+  const handleSaveToBook = async () => {
     if (calc.waterWarning || calc.flourWarning) {
       if (calc.waterWarning) {
         showToast(
@@ -831,8 +982,19 @@ export default function App() {
       createdAt: new Date().toISOString()
     };
 
-    setSavedRecipes(prev => [newEntry, ...prev]);
-    showToast(`配方「${name}」已儲存至配方簿！`);
+    if (user) {
+      try {
+        await saveUserRecipe(user.uid, newEntry);
+        showToast(`配方「${name}」已同步儲存至雲端配方簿！`);
+      } catch (err) {
+        console.error('Save recipe to Firestore error:', err);
+        showToast('雲端儲存失敗，請檢查網路或權限後重試', 'error');
+      }
+      return;
+    }
+
+    setLocalRecipes(prev => [newEntry, ...prev]);
+    showToast(`配方「${name}」已儲存至本機配方簿！`);
   };
 
   // 載入配方
@@ -1040,7 +1202,7 @@ export default function App() {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      showToast('已下載單頁部署版 index.html（可直接上傳或點擊開啟）');
+      showToast('已下載單頁離線版 index.html（僅支援本機儲存，無 Firebase 雲端同步）');
     } catch {
       showToast('下載單頁 HTML 失敗，請重試', 'error');
     }
@@ -1206,6 +1368,57 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            {isFirebaseConfigured ? (
+              user ? (
+                <div className="flex items-center gap-1.5 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  {user.photoURL ? (
+                    <img
+                      src={user.photoURL}
+                      alt={user.displayName || '使用者頭像'}
+                      className="w-5 h-5 rounded-full shrink-0 border border-amber-300"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
+                  )}
+                  <span
+                    className="hidden md:inline text-xs font-semibold text-amber-950 max-w-[120px] truncate"
+                    title={user.email || user.displayName || ''}
+                  >
+                    {user.displayName || user.email}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignOut}
+                    disabled={isAuthActionPending}
+                    className="text-xs font-bold text-gray-600 hover:text-red-700 px-1.5 py-0.5 rounded hover:bg-amber-100 transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title="登出 Google 帳號"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">登出</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  disabled={authLoading || isAuthActionPending}
+                  className="px-3 py-2 text-xs sm:text-sm font-bold text-amber-900 bg-white hover:bg-amber-50 border border-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+                  title="登入 Google 帳號以跨裝置雲端同步配方"
+                >
+                  <LogIn className="w-4 h-4 shrink-0" />
+                  <span>Google 登入</span>
+                </button>
+              )
+            ) : (
+              <span
+                className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-gray-600 bg-gray-100 border border-gray-200 rounded-lg whitespace-nowrap"
+                title="尚未設定 Firebase 環境變數，目前以瀏覽器本機模式儲存配方"
+              >
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                <span>本機模式</span>
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setIsBookModalOpen(true)}
@@ -1286,10 +1499,10 @@ export default function App() {
               type="button"
               onClick={handleDownloadStandaloneHtml}
               className="bg-white border border-amber-300 hover:bg-amber-50 text-amber-900 font-bold py-2 px-3.5 rounded-lg transition-colors text-xs sm:text-sm flex items-center gap-1.5 shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
-              title="下載免編譯單一 HTML 檔案，可直接上傳部署或離線開啟"
+              title="下載單頁離線版 HTML（僅支援本機儲存，無 Firebase 雲端同步）"
             >
               <Download className="w-4 h-4 shrink-0" />
-              <span>下載單頁 HTML</span>
+              <span>下載單頁 HTML（離線版）</span>
             </button>
             <button
               type="button"
@@ -3072,7 +3285,73 @@ export default function App() {
               </button>
             </div>
 
+            {/* 同步模式狀態列 */}
+            <div className="px-6 py-2.5 border-b border-gray-200 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
+              {user ? (
+                <div className="flex items-center gap-1.5 text-emerald-800 font-semibold">
+                  <Cloud className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span>雲端同步中 · {user.email || user.displayName || 'Google 帳號'}</span>
+                </div>
+              ) : isFirebaseConfigured ? (
+                <>
+                  <div className="flex items-center gap-1.5 text-gray-600 font-medium">
+                    <HardDrive className="w-4 h-4 shrink-0 text-gray-500" />
+                    <span>本機模式（配方僅存於此瀏覽器，登入可跨裝置同步）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={authLoading || isAuthActionPending}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <LogIn className="w-3.5 h-3.5 shrink-0" />
+                    <span>Google 登入</span>
+                  </button>
+                </>
+              ) : (
+                <div className="flex items-center gap-1.5 text-gray-600 font-medium">
+                  <HardDrive className="w-4 h-4 shrink-0 text-gray-500" />
+                  <span>本機模式（尚未設定 Firebase 環境變數，配方存於此瀏覽器）</span>
+                </div>
+              )}
+            </div>
+
             <div className="p-6 overflow-y-auto flex-1 bg-gray-50/50 space-y-3">
+              {/* 本機舊配方遷移提示條 */}
+              {user && unmigratedLocalRecipes.length > 0 && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs sm:text-sm text-amber-950">
+                    <UploadCloud className="w-5 h-5 shrink-0 text-amber-700 mt-0.5" />
+                    <div>
+                      <p className="font-bold">
+                        偵測到本機有 {unmigratedLocalRecipes.length} 筆舊配方尚未同步至雲端
+                      </p>
+                      <p className="text-xs text-amber-800 mt-0.5">
+                        匯入後會以原配方 ID 寫入雲端並備份保留本機原資料，不會重複建立。
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleMigrateLocalRecipes}
+                      disabled={isMigrating}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-800 hover:bg-amber-900 text-white font-bold text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isMigrating ? '匯入中...' : `匯入雲端 (${unmigratedLocalRecipes.length})`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMigrationDismissed(true)}
+                      disabled={isMigrating}
+                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-medium text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      暫時略過
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {savedRecipes.length === 0 ? (
                 <div className="text-center py-12">
                   <p className="text-gray-500 font-medium">目前還沒有儲存任何配方</p>
@@ -3133,8 +3412,18 @@ export default function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setSavedRecipes(prev => prev.filter(r => r.id !== item.id));
+                          onClick={async () => {
+                            if (user) {
+                              try {
+                                await deleteUserRecipe(user.uid, item.id);
+                                showToast(`已從雲端刪除配方「${item.recipeName}」`);
+                              } catch (err) {
+                                console.error('Delete recipe from Firestore error:', err);
+                                showToast('雲端刪除失敗，請稍後重試', 'error');
+                              }
+                              return;
+                            }
+                            setLocalRecipes(prev => prev.filter(r => r.id !== item.id));
                             showToast(`已刪除配方「${item.recipeName}」`);
                           }}
                           className="bg-white hover:bg-red-50 text-red-500 hover:text-red-600 p-2 rounded-lg transition-colors border border-gray-200 hover:border-red-200 cursor-pointer"

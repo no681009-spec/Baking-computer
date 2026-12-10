@@ -22,12 +22,28 @@ class RootErrorBoundary extends React.Component<
 
   componentDidCatch(error: unknown) {
     console.error('Application render error:', error);
+  }
+
+  private handleBackupAndReset = () => {
     try {
+      const raw = localStorage.getItem('bakers_calculator_saved_recipes_v2');
+      if (raw) {
+        const blob = new Blob([raw], {type: 'application/json;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `baking_recipes_backup_${Date.now()}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
       localStorage.removeItem('bakers_calculator_saved_recipes_v2');
     } catch {
       // ignore storage errors
     }
-  }
+    window.location.reload();
+  };
 
   render() {
     if (this.state.hasError) {
@@ -38,15 +54,24 @@ class RootErrorBoundary extends React.Component<
               🍞 烘焙材料計算器
             </h1>
             <p className="text-sm text-gray-600 mb-5">
-              偵測到舊版快取資料異常，已自動清理完成。請點擊下方按鈕重新載入頁面。
+              頁面發生未預期的渲染錯誤。為保護您的配方資料，系統未自動清除本機儲存內容，請先嘗試重新載入頁面。
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-5 py-2.5 bg-amber-800 hover:bg-amber-900 text-white font-bold rounded-lg text-sm cursor-pointer"
-            >
-              重新載入頁面
-            </button>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full sm:w-auto px-5 py-2.5 bg-amber-800 hover:bg-amber-900 text-white font-bold rounded-lg text-sm cursor-pointer"
+              >
+                重新載入頁面
+              </button>
+              <button
+                type="button"
+                onClick={this.handleBackupAndReset}
+                className="w-full sm:w-auto px-4 py-2.5 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 font-bold rounded-lg text-xs sm:text-sm cursor-pointer"
+              >
+                備份並重設本機快取
+              </button>
+            </div>
           </div>
         </div>
       );
